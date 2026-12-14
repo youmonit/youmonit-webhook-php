@@ -14,7 +14,7 @@ The receiver checks the signature, ignores repeated deliveries, and hands each e
 | `send-test.php` | Sends a signed sample event to your receiver. |
 | `config.example.php` | Settings. Copy to `config.php`. |
 
-As shipped, the handler writes each event to `storage/webhook.log` and, if you set `forward_url`, posts a message to a Slack-compatible incoming webhook.
+As shipped, the handler writes each event to `storage/webhook.log` and, if you set `forward_url`, posts outages, recoveries and certificate warnings to a Slack-compatible incoming webhook.
 
 ## Try it on your machine
 
@@ -31,6 +31,7 @@ In a second terminal, with the same secret:
 export YOUMONIT_WEBHOOK_SECRET=any-test-secret
 php send-test.php http://127.0.0.1:8080/webhook.php down
 php send-test.php http://127.0.0.1:8080/webhook.php up
+php send-test.php http://127.0.0.1:8080/webhook.php ssl      # also: degraded, paused, ack
 cat storage/webhook.log
 ```
 
@@ -64,6 +65,9 @@ The body always has the same envelope:
   "account_id": 42,
   "data": {
     "monitor_id": 123,
+    "name": "Storefront",
+    "type": "web",
+    "target": "https://shop.example.com",
     "incident_id": 456,
     "http_code": 503,
     "error_message": "HTTP 503 Service Unavailable",
@@ -72,14 +76,57 @@ The body always has the same envelope:
 }
 ```
 
+## Events
+
+Every event about a monitor carries `monitor_id`, `name`, `type` and `target` in `data`. The table lists what comes on top of that.
+
+**Monitor state**
+
+| Event | When | Also in `data` |
+| --- | --- | --- |
+| `monitor.down` | An outage was confirmed and an incident opened. | `incident_id`, `http_code`, `error_message`, `confirming_checkers` |
+| `monitor.up` | The monitor is back and the incident closed. | `incident_id` |
+| `monitor.degraded` | The monitor has been degraded for longer than you allow. | `incident_id`, `error_message` |
+| `monitor.ssl_expiring` | The HTTPS certificate expires in 30, 14 or 7 days, or has expired. Needs the certificate reminder switched on for the monitor. | `expires_at`, `days_left`, `threshold_days` (no `type`) |
+
+**Monitor settings**
+
+| Event | When | Also in `data` |
+| --- | --- | --- |
+| `monitor.created` | A monitor was added. | |
+| `monitor.updated` | Its settings were changed. | `changed`: names of the changed fields |
+| `monitor.paused` | Checks and alerts were stopped. | |
+| `monitor.resumed` | Checks were started again. | |
+| `monitor.deleted` | The monitor was deleted. | |
+
+**Incidents**
+
+| Event | When | Also in `data` |
+| --- | --- | --- |
+| `incident.acknowledged` | Somebody marked the incident as being handled. | `incident_id`, `acknowledged_at`, `user_id` |
+| `incident.resolved` | The incident was closed, by recovery or by hand. | `incident_id`, `started_at`, `resolved_at`, `duration_seconds`, `manual`, and `user_id` when closed by hand |
+
+**Billing** (no monitor fields)
+
 | Event | When | `data` |
 | --- | --- | --- |
-| `monitor.down` | An outage was confirmed and an incident opened. | `monitor_id`, `incident_id`, `http_code`, `error_message`, `confirming_checkers` |
-| `monitor.up` | The monitor is back and the incident closed. | `monitor_id`, `incident_id` |
+| `invoice.created` | An invoice was issued. | `invoice_id`, `invoice_number`, `amount`, `vat_amount`, `total`, `currency`, `status`, `paid_at` |
+| `invoice.paid` | An invoice was paid. | the same |
+| `invoice.failed` | A payment did not go through. | `invoice_id` (may be null), `amount_due`, `currency`, `attempt_count`, `next_attempt_at` |
+
+**Team** (no monitor fields)
+
+| Event | When | `data` |
+| --- | --- | --- |
+| `member.invited` | Somebody was invited to the workspace. | `email`, `role`, `invited_by` |
+| `member.joined` | An invitation was accepted. | `user_id`, `email`, `role` |
+| `member.removed` | A member was removed. | `user_id`, `email`, `role` |
 
 The test button sends `monitor.up` with `"test": true` and `monitor_id` 0 in `data`.
 
-The event carries ids, not names. To get the monitor's name, address or the incident's history, call the API with the id. See the [PHP API examples](https://github.com/youmonit/youmonit-api-php).
+A recovery sends both `monitor.up` and `incident.resolved`. Subscribe to the one you need, or handle both.
+
+For more than the event carries, such as recent checks or the incident's history, call the API with the id. See the [PHP API examples](https://github.com/youmonit/youmonit-api-php).
 
 ## Checking the signature
 
@@ -108,14 +155,14 @@ So:
 
 ## Writing your own handler
 
-Open `src/Handler.php` and change `monitorDown()` and `monitorUp()`:
+Open `src/Handler.php`. Change `monitorDown()` and `monitorUp()`, and add a branch to the `match` for any other event you want:
 
 ```php
 private function monitorDown(array $payload): void
 {
     $d = $payload['data'];
     // Your work: open a ticket, page somebody, flip a feature flag.
-    Tickets::open("Monitor {$d['monitor_id']} is down", $d['error_message']);
+    Tickets::open("{$d['name']} is down", $d['error_message']);
 }
 ```
 
