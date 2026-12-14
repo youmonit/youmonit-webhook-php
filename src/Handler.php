@@ -29,35 +29,69 @@ final class Handler
         }
 
         match ($payload['event']) {
-            'monitor.down' => $this->monitorDown($payload),
-            'monitor.up'   => $this->monitorUp($payload),
-            // Events you did not write a branch for are accepted and noted,
-            // so a new event type never makes your endpoint return an error.
-            default        => $this->log('ignored event ' . $payload['event']),
+            'monitor.down'         => $this->monitorDown($payload),
+            'monitor.up'           => $this->monitorUp($payload),
+            'monitor.degraded'     => $this->monitorDegraded($payload),
+            'monitor.ssl_expiring' => $this->sslExpiring($payload),
+            // Every other event (monitor.created, incident.acknowledged,
+            // invoice.paid, member.joined, ...) is accepted and noted. Add a
+            // branch above for the ones you care about. The README lists
+            // them all with their data.
+            default                => $this->log($payload['event'] . ' ' . json_encode($data, JSON_UNESCAPED_SLASHES)),
         };
     }
 
     /**
      * A monitor went down and the outage was confirmed.
-     * data: monitor_id, incident_id, http_code, error_message, confirming_checkers
+     * data: monitor_id, name, type, target, incident_id, http_code, error_message, confirming_checkers
      */
     private function monitorDown(array $payload): void
     {
         $d = $payload['data'];
-        $reason = $d['error_message'] ?: ('HTTP ' . ($d['http_code'] ?? '?'));
-        $this->log("DOWN monitor {$d['monitor_id']} incident {$d['incident_id']}: $reason");
-        $this->notify(":red_circle: Monitor {$d['monitor_id']} is DOWN: $reason\n" . $this->link($d));
+        $reason = ($d['error_message'] ?? '') ?: ('HTTP ' . ($d['http_code'] ?? '?'));
+        $this->log("DOWN {$this->label($d)} incident {$d['incident_id']}: $reason");
+        $this->notify(":red_circle: {$this->label($d)} is DOWN: $reason\n" . $this->link($d));
     }
 
     /**
      * The monitor is back and the incident is closed.
-     * data: monitor_id, incident_id
+     * data: monitor_id, name, type, target, incident_id
      */
     private function monitorUp(array $payload): void
     {
         $d = $payload['data'];
-        $this->log("UP monitor {$d['monitor_id']} incident " . ($d['incident_id'] ?? '-'));
-        $this->notify(":large_green_circle: Monitor {$d['monitor_id']} is back UP\n" . $this->link($d));
+        $this->log("UP {$this->label($d)} incident " . ($d['incident_id'] ?? '-'));
+        $this->notify(":large_green_circle: {$this->label($d)} is back UP\n" . $this->link($d));
+    }
+
+    /**
+     * The monitor answers, but slowly or with warnings, for longer than you allow.
+     * data: monitor_id, name, type, target, incident_id, error_message
+     */
+    private function monitorDegraded(array $payload): void
+    {
+        $d = $payload['data'];
+        $this->log("DEGRADED {$this->label($d)}: " . ($d['error_message'] ?? ''));
+        $this->notify(":large_yellow_circle: {$this->label($d)} is degraded: " . ($d['error_message'] ?? '') . "\n" . $this->link($d));
+    }
+
+    /**
+     * The HTTPS certificate of a monitored site is about to expire.
+     * data: monitor_id, name, target, expires_at, days_left, threshold_days
+     */
+    private function sslExpiring(array $payload): void
+    {
+        $d = $payload['data'];
+        $this->log("SSL {$this->label($d)} expires {$d['expires_at']} ({$d['days_left']} days left)");
+        $this->notify(":lock: The certificate of {$this->label($d)} expires in {$d['days_left']} days\n" . $this->link($d));
+    }
+
+    /** "Storefront (https://shop.example.com)", or the id when the name is missing. */
+    private function label(array $d): string
+    {
+        $name = (string) ($d['name'] ?? '');
+        if ($name === '') return 'Monitor ' . (int) ($d['monitor_id'] ?? 0);
+        return $name . (!empty($d['target']) ? " ({$d['target']})" : '');
     }
 
     private function link(array $d): string
